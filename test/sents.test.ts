@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { after, describe, it } from 'node:test';
+import { fileURLToPath } from 'node:url';
 
 import watch, {
   type CorpusOptions,
@@ -19,7 +20,7 @@ const cleanups: (() => void)[] = [];
 let rootCount = 0;
 
 // Use a known temp dir for all tests, cleaned before and after the suite.
-const { pathname: tmpdir } = new URL('./tmp', import.meta.url);
+const tmpdir = fileURLToPath(new URL('./tmp', import.meta.url));
 fs.rmSync(tmpdir, { recursive: true, force: true });
 
 after(() => {
@@ -165,25 +166,43 @@ describe('sents v1', () => {
     ]);
   });
 
-  it('announces hard-link changes on all linked paths', async () => {
+  it('announces hard-link changes on all linked paths and cleans up on unlink', async () => {
     const ctx = await createWatcher();
 
     fs.writeFileSync(ctx.t('testFile1'), 'hi');
     fs.linkSync(ctx.t('testFile1'), ctx.t('testFile2'));
 
     assert.equal(await ctx.wait(2), true);
-    assert.deepEqual(ctx.queue, [
-      { type: 'add', filename: 'testFile1' },
-      { type: 'add', filename: 'testFile2' },
-    ]);
+    assert.deepEqual(
+      ctx.queue.sort((a, b) => a.filename.localeCompare(b.filename)),
+      [
+        { type: 'add', filename: 'testFile1' },
+        { type: 'add', filename: 'testFile2' },
+      ],
+    );
     ctx.clear();
 
     fs.appendFileSync(ctx.t('testFile2'), '\nand stuff');
     assert.equal(await ctx.wait(2), true);
-    assert.deepEqual(ctx.queue, [
-      { type: 'change', filename: 'testFile1' },
-      { type: 'change', filename: 'testFile2' },
-    ]);
+    assert.deepEqual(
+      ctx.queue.sort((a, b) => a.filename.localeCompare(b.filename)),
+      [
+        { type: 'change', filename: 'testFile1' },
+        { type: 'change', filename: 'testFile2' },
+      ],
+    );
+    ctx.clear();
+
+    // Unlink one hard link; subsequent edits should only announce the surviving path.
+    fs.unlinkSync(ctx.t('testFile1'));
+    assert.equal(await ctx.wait(1), true);
+    assert.deepEqual(ctx.queue, [{ type: 'delete', filename: 'testFile1' }]);
+    ctx.clear();
+
+    fs.appendFileSync(ctx.t('testFile2'), '\nmore');
+    assert.equal(await ctx.wait(1), true);
+    assert.equal(await ctx.wait(2, 80), false);
+    assert.deepEqual(ctx.queue, [{ type: 'change', filename: 'testFile2' }]);
   });
 
   it('announces delete and add when renaming folder to different case', async () => {
@@ -202,7 +221,11 @@ describe('sents v1', () => {
     ]);
   });
 
-  it('emits error when watched directory is removed', async () => {
+  it('emits error when watched directory is removed', async (t) => {
+    if (process.platform === 'win32') {
+      t.skip('Windows locks open watched directories against rmdir');
+      return;
+    }
     const ctx = await createWatcher();
 
     const err = await new Promise<Error>((resolve, reject) => {
@@ -214,6 +237,31 @@ describe('sents v1', () => {
       fs.rmdirSync(ctx.t('.'));
     });
     assert.ok(err instanceof Error);
+  });
+
+  it('rejects active for-await loop when watched directory is removed', async (t) => {
+    if (process.platform === 'win32') {
+      t.skip('Windows locks open watched directories against rmdir');
+      return;
+    }
+    const root = makeTempRoot();
+    const w = watch(root);
+    cleanups.push(() => w.close());
+    // Attach error handler so EventEmitter does not throw synchronously before for-await catches.
+    w.on('error', () => {});
+    await w.ready;
+    await new Promise((r) => setTimeout(r, 50));
+
+    const timer = setTimeout(() => {
+      fs.rmdirSync(root);
+    }, 30);
+
+    await assert.rejects(async () => {
+      for await (const _batch of w) {
+        // should reject when root disappears
+      }
+    });
+    clearTimeout(timer);
   });
 
   it('suppresses initial scan events by default and exposes files() snapshot', async () => {
@@ -320,6 +368,141 @@ describe('sents v1', () => {
     assert.deepEqual(ctx.queue, [{ type: 'add', filename: path.join('2027', 'post.md') }]);
   });
 
+  it('purges all descendants when deleting a non-empty nested directory', async () => {
+    const root = makeTempRoot();
+    fs.mkdirSync(path.join(root, 'parent', 'child'), { recursive: true });
+    fs.writeFileSync(path.join(root, 'parent', 'a.txt'), 'a');
+    fs.writeFileSync(path.join(root, 'parent', 'child', 'b.txt'), 'b');
+
+    const ctx = new TestWatcherContext(root, { delay: 30 });
+    cleanups.push(ctx.cleanup);
+    await ctx.ready;
+    await new Promise((r) => setTimeout(r, 50));
+
+    fs.rmSync(path.join(root, 'parent'), { recursive: true, force: true });
+    assert.equal(await ctx.wait(4), true);
+
+    const deleted = ctx.queue
+      .filter((e) => e.type === 'delete')
+      .map((e) => e.filename)
+      .sort();
+    assert.deepEqual(deleted, [
+      `parent${path.sep}`,
+      path.join('parent', 'a.txt'),
+      path.join('parent', 'child', path.sep),
+      path.join('parent', 'child', 'b.txt'),
+    ]);
+    assert.deepEqual(ctx.watcher.files(), []);
+  });
+
+  it('discovers nested files when a pre-populated directory is moved in', async () => {
+    const outside = makeTempRoot();
+    const staged = path.join(outside, 'imported');
+    fs.mkdirSync(path.join(staged, 'deep'), { recursive: true });
+    fs.writeFileSync(path.join(staged, 'one.txt'), '1');
+    fs.writeFileSync(path.join(staged, 'deep', 'two.txt'), '2');
+
+    const ctx = await createWatcher({ delay: 30 });
+
+    fs.renameSync(staged, ctx.t('imported'));
+    assert.equal(await ctx.wait(4), true);
+
+    const added = ctx.queue
+      .filter((e) => e.type === 'add')
+      .map((e) => e.filename)
+      .sort();
+    assert.deepEqual(added, [
+      `imported${path.sep}`,
+      path.join('imported', 'deep', path.sep),
+      path.join('imported', 'deep', 'two.txt'),
+      path.join('imported', 'one.txt'),
+    ]);
+  });
+
+  it('ignores dotfiles by default and tracks them when dotfiles: true', async () => {
+    const root = makeTempRoot();
+    fs.mkdirSync(path.join(root, '.git'));
+    fs.writeFileSync(path.join(root, '.git', 'HEAD'), 'ref');
+    fs.writeFileSync(path.join(root, '.env'), 'SECRET=1');
+    fs.writeFileSync(path.join(root, 'visible.txt'), 'ok');
+
+    const hiddenCtx = new TestWatcherContext(root, { dotfiles: false });
+    cleanups.push(hiddenCtx.cleanup);
+    await hiddenCtx.ready;
+    assert.deepEqual(hiddenCtx.watcher.files(), ['visible.txt']);
+
+    await new Promise((r) => setTimeout(r, 50));
+    fs.writeFileSync(path.join(root, '.newdot'), 'ignored');
+    assert.equal(await hiddenCtx.wait(1, 80), false);
+    assert.deepEqual(hiddenCtx.queue, []);
+
+    const shownCtx = new TestWatcherContext(root, { dotfiles: true });
+    cleanups.push(shownCtx.cleanup);
+    await shownCtx.ready;
+    assert.deepEqual(shownCtx.watcher.files(), [
+      '.env',
+      `.git${path.sep}`,
+      path.join('.git', 'HEAD'),
+      '.newdot',
+      'visible.txt',
+    ]);
+
+    await new Promise((r) => setTimeout(r, 50));
+    fs.writeFileSync(path.join(root, '.live'), 'seen');
+    assert.equal(await shownCtx.wait(1), true);
+    assert.deepEqual(shownCtx.queue, [{ type: 'add', filename: '.live' }]);
+  });
+
+  it('does not follow directory symlinks including circular loops', async () => {
+    const root = makeTempRoot();
+    const linkType = process.platform === 'win32' ? 'junction' : 'dir';
+    fs.symlinkSync(root, path.join(root, 'self-loop'), linkType);
+
+    const ctx = new TestWatcherContext(root);
+    cleanups.push(ctx.cleanup);
+    await ctx.ready;
+
+    // Symlink itself is tracked as a non-directory entry without recursing into itself.
+    assert.deepEqual(ctx.watcher.files(), ['self-loop']);
+
+    await new Promise((r) => setTimeout(r, 50));
+    fs.symlinkSync(root, path.join(root, 'live-loop'), linkType);
+    assert.equal(await ctx.wait(1), true);
+    assert.deepEqual(ctx.queue, [{ type: 'add', filename: 'live-loop' }]);
+  });
+
+  it('reports delete and add on atomic rename replacement and continues tracking changes', async () => {
+    const ctx = await createWatcher({ delay: 30 });
+
+    fs.writeFileSync(ctx.t('target.txt'), 'v1');
+    assert.equal(await ctx.wait(1), true);
+    const firstIno = ctx.batches[0]?.[0]?.ino;
+    assert.ok(firstIno !== undefined);
+    ctx.clear();
+
+    // Simulate atomic editor save using a hidden temp file renamed onto target.txt.
+    fs.writeFileSync(ctx.t('.target.tmp'), 'v2');
+    fs.renameSync(ctx.t('.target.tmp'), ctx.t('target.txt'));
+    assert.equal(await ctx.wait(2), true);
+
+    assert.deepEqual(
+      ctx.queue,
+      [
+        { type: 'delete', filename: 'target.txt' },
+        { type: 'add', filename: 'target.txt' },
+      ],
+    );
+    const flatEvents = ctx.batches.flat();
+    const newIno = flatEvents.find((e) => e.type === 'add')?.ino;
+    assert.ok(newIno !== undefined && newIno !== firstIno);
+    ctx.clear();
+
+    // Verify the new inode is tracked for subsequent in-place changes.
+    fs.writeFileSync(ctx.t('target.txt'), 'v3-longer');
+    assert.equal(await ctx.wait(1), true);
+    assert.deepEqual(ctx.queue, [{ type: 'change', filename: 'target.txt' }]);
+  });
+
   it('does not re-emit deletions after a multi-file directory rescan', async () => {
     const ctx = await createWatcher({ delay: 30 });
 
@@ -371,28 +554,35 @@ describe('sents v1', () => {
     });
   });
 
+  it('rejects ready when target is a regular file instead of a directory', async () => {
+    const root = makeTempRoot();
+    const filePath = path.join(root, 'plain.txt');
+    fs.writeFileSync(filePath, 'not a dir');
+
+    const w = watch(filePath);
+    await assert.rejects(w.ready, /not a directory/);
+  });
+
   it('supports Symbol.dispose and Symbol.asyncDispose', async () => {
     const root = makeTempRoot();
 
     let closedSync = false;
-    {
-      using w = watch(root);
-      await w.ready;
-      w.once('close', () => {
-        closedSync = true;
-      });
-    }
+    const syncWatcher = watch(root);
+    await syncWatcher.ready;
+    syncWatcher.once('close', () => {
+      closedSync = true;
+    });
+    syncWatcher[Symbol.dispose]();
     assert.equal(closedSync, true);
 
     let closedAsync = false;
-    {
-      await using w = watch(root);
-      await w.ready;
-      w.once('close', () => {
-        closedAsync = true;
-      });
-      fs.writeFileSync(path.join(root, 'async-dispose.txt'), 'hi');
-    }
+    const asyncWatcher = watch(root);
+    await asyncWatcher.ready;
+    asyncWatcher.once('close', () => {
+      closedAsync = true;
+    });
+    fs.writeFileSync(path.join(root, 'async-dispose.txt'), 'hi');
+    await asyncWatcher[Symbol.asyncDispose]();
     assert.equal(closedAsync, true);
   });
 
