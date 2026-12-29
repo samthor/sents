@@ -7,9 +7,13 @@ Filesystem watcher that uses `fs.watch` and friends (i.e., no polling).
 # Features
 
 * Zero dependencies 🍩 and no native code
-* Supports macOS, Linux, Windows (and probably others) via the same API
-* Supports hard links (announces changes at all places inode is found)
+* Async, non-blocking directory scans (`fs/promises`) and non-recursive single-directory rescans
+* Global trailing-edge batching via `for await` or events (`'batch'`, `'raw'`)
+* Filtered per-directory watching on Linux (prunes excluded subdirectories before calling `fs.watch`)
+* Supports hard links (announces changes at all places an inode is found)
 * Handles awkward renames on case-insensitive filesystems ("foo" => "FOO" is announced)
+* Supports `AbortSignal` and explicit resource management (`using` / `await using`)
+* Uses `bigint` `lstat` internally for exact 64-bit inodes and nanosecond `mtimeNs` precision
 
 It does not support some features:
 
@@ -20,15 +24,40 @@ It does not support some features:
 
 # Usage
 
-Basic usage:
+Modern async iteration (recommended):
 
-```js
-import buildWatcher from 'sents';
+```ts
+import watch from 'sents';
 
-// Create a watcher by passing a directory name ("." for the current dir).
-const watcher = buildWatcher('.');
+const ac = new AbortController();
+process.once('SIGINT', () => ac.abort());
 
-// Type can be 'add', 'change', or 'remove'.
+const watcher = watch('.', {
+  signal: ac.signal,
+  delay: 50,
+  filter: (rel) => rel.endsWith('/') || rel.endsWith('.md'),
+});
+
+// Yields coalesced WatchEvent[] batches after the initial scan completes.
+for await (const batch of watcher) {
+  for (const { type, name, ino } of batch) {
+    console.warn(type.toUpperCase(), name, ino);
+  }
+}
+```
+
+Or with events:
+
+```ts
+import watch from 'sents';
+
+const watcher = watch('.', { delay: 50 });
+
+watcher.on('batch', (events) => {
+  console.warn(events);
+});
+
+// Type is 'add', 'change', or 'delete'.
 watcher.on('raw', (filename, type, ino) => {
   console.warn(type.toUpperCase(), filename, ino);
 });
@@ -38,57 +67,49 @@ watcher.on('error', (e) => {
   console.warn('got error', e);
 });
 
-// Call .close() to shut down the watcher.
-setTimeout(() => {
-  watcher.close();
-}, 60 * 1000);
+// Call .close() (or abort signal, or `using watcher = watch(...)`) to shut down.
+setTimeout(() => watcher.close(), 60 * 1000);
 ```
 
 Note that this watches a single _directory_, and directly watching files is not supported.
 
-The only events emitted by `sents` are "ready", "raw", and "error".
+The events emitted by `sents` are `"ready"`, `"batch"`, `"raw"`, `"close"`, and `"error"`.
 
 # Options
 
-This also supports some options:
-
-```js
-const watcher = buildWatcher('.', {
+```ts
+const watcher = watch('.', {
+  signal: ac.signal,
   dotfiles: false,
+  initial: false,
   filter: (rel) => true,
-  delay: 1000,
+  delay: 50,
 });
 ```
 
-* `dotfiles` controls whether files starting with '.' are returned (default `false`)
-* `filter` allows filtering of the results (return `true` to include, default includes all)
-  - When directories are passed, they'll end with `path.sep` (i.e., "/" most places); if you filter them, you'll _never_ be asked or notified about their subdirectories
-  - This should be a pure function—don't change results over time—otherwise, you're gonna have a bad time
-* `delay` allows you to delay and aggregate changes by ms (if unset, uses a microtask)
+* `signal` is an optional `AbortSignal` that shuts down the watcher when aborted
+* `dotfiles` controls whether files starting with `.` are included (default `false`)
+* `initial` controls whether pre-existing files from the initial scan are emitted as the first batch (default `false`); call `watcher.files()` after `await watcher.ready` to inspect the tracked tree directly
+* `filter` allows filtering of results (return `true` to include, default includes all)
+  - When directories are passed, they end with `path.sep` (i.e., `/` most places); if you filter them out, `sents` never scans or watches their subdirectories
+  - This should be a pure function—don't change results over time
+* `delay` is a global trailing-edge debounce in ms to aggregate bursts into a single batch (if negative/unset, coalesces on a microtask)
 
 # Notes
 
-On macOS and Windows, watching a whole directory subtree is fairly cheap.
-On Linux and other platforms, this package installs a watcher on every subdirectory.
-Keep this in mind when building tools using `sents`—be sure to use `filter` to limit what you're watching.
+On macOS and Windows, watching a whole directory subtree natively is cheap.
+On Linux and other platforms, `sents` installs a watcher only on subdirectories allowed by `filter`.
+Keep this in mind when building tools using `sents`—use `filter` to prune folders like `node_modules/` or `.git/`.
 
-## Ready Check
+## Initial Snapshot
 
-If you don't want to get all initial updates (i.e., the first scan of files) then you do either of:
+By default (`initial: false`), `sents` does not emit `'add'` events for files that already exist before watching starts.
+If you need the initial list of tracked files, wait for `ready` and call `files()`:
 
-```js
+```ts
+const watcher = watch('.');
 await watcher.ready;
-watcher.once('ready', () => {...});
+console.log(watcher.files());
 ```
 
-## Glob Support
-
-This doesn't have glob support or any built-in filtering aside the controls above.
-If you want to write a command-line tool or similar, you should build a `filter` function that supports globs.
-Check out [sents-cli](https://npmjs.com/package/sents-cli).
-
-## Files Only
-
-Technically this package isn't a _file_ watcher, it's a _directory_ watcher (most files watchers are).
-It's not more efficient to watch single files than it is a whole directory (since it has to be watched in case the file is removed).
-If you just want to watch a small number of files for changes, be sure to allow them specifically in `filter`, while ignoring all other files or directories.
+Or pass `{ initial: true }` to receive the initial scan as the first yielded batch.

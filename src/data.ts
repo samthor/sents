@@ -1,19 +1,8 @@
+// Maps each key to a unique set of values.
+export class MultiMap<K, V> {
+  #raw = new Map<K, Set<V>>();
 
-/**
- * @template K
- * @template V
- */
-export class MultiMap {
-
-  /** @type {Map<K, Set<V>>} */
-  #raw = new Map();
-
-  /**
-   * @param {K} k
-   * @param {V} v
-   * @return {boolean} if there was a change
-   */
-  set(k, v) {
+  set(k: K, v: V): boolean {
     const prev = this.#raw.get(k);
     if (prev === undefined) {
       this.#raw.set(k, new Set([v]));
@@ -27,11 +16,7 @@ export class MultiMap {
     return true;
   }
 
-  /**
-   * @param {K} k
-   * @return {V[]}
-   */
-  all(k) {
+  all(k: K): V[] {
     const prev = this.#raw.get(k);
     if (prev === undefined) {
       return [];
@@ -39,12 +24,7 @@ export class MultiMap {
     return [...prev];
   }
 
-  /**
-   * @param {K} k
-   * @param {V} v
-   * @return {boolean} if there was a change
-   */
-  remove(k, v) {
+  remove(k: K, v: V): boolean {
     const prev = this.#raw.get(k);
     if (prev === undefined || !prev.has(v)) {
       return false;

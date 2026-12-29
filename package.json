@@ -1,14 +1,22 @@
 {
   "name": "sents",
-  "version": "0.3.3",
+  "version": "1.0.0",
   "description": "Sentinels file watcher",
-  "main": "lib/index.js",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
   "exports": {
-    "import": "./lib/index.js",
-    "require": "./dist.cjs",
-    "types": "./types.d.ts"
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
   },
-  "types": "./types.d.ts",
+  "files": [
+    "dist"
+  ],
+  "engines": {
+    "node": ">=22.18"
+  },
   "repository": {
     "type": "git",
     "url": "git+https://github.com/samthor/sents.git"
@@ -20,13 +28,13 @@
   },
   "homepage": "https://github.com/samthor/sents#readme",
   "devDependencies": {
-    "@types/node": "^16.4.8",
-    "ava": "^3.13.0",
-    "rollup": "^2.33.3"
+    "@types/node": "^25.0.0",
+    "typescript": "^7.1.2"
   },
   "scripts": {
-    "test": "ava",
-    "prepublishOnly": "rollup --format=cjs lib/index.js > dist.cjs"
-  },
-  "type": "module"
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "prepublishOnly": "pnpm run build",
+    "test": "node --test test/**/*.test.ts"
+  }
 }
