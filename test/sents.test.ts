@@ -184,9 +184,25 @@ describe('sents v1', () => {
 
     fs.appendFileSync(ctx.t('testFile2'), '\nand stuff');
     assert.equal(await ctx.wait(2), true);
+    assert.equal(await ctx.wait(3, 80), false);
     assert.deepEqual(
       ctx.queue.sort((a, b) => a.filename.localeCompare(b.filename)),
       [
+        { type: 'change', filename: 'testFile1' },
+        { type: 'change', filename: 'testFile2' },
+      ],
+    );
+    ctx.clear();
+
+    // Even when a directory rescan checks both hard links in one pass, only emit once per link.
+    fs.appendFileSync(ctx.t('testFile2'), '\nrescan');
+    fs.writeFileSync(ctx.t('other'), 'x');
+    assert.equal(await ctx.wait(3), true);
+    assert.equal(await ctx.wait(4, 80), false);
+    assert.deepEqual(
+      ctx.queue.sort((a, b) => a.filename.localeCompare(b.filename)),
+      [
+        { type: 'add', filename: 'other' },
         { type: 'change', filename: 'testFile1' },
         { type: 'change', filename: 'testFile2' },
       ],

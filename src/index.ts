@@ -312,6 +312,8 @@ export class CorpusWatcher extends EventEmitter<CorpusEventMap> {
         }
         if (changeKey(prev) !== changeKey(meta)) {
           for (const linked of this.#inodeMap.all(inodeKey(meta))) {
+            // Sync cached metadata for every hard link so later checks do not re-emit change.
+            this.#dirs.get(path.dirname(linked))?.set(path.basename(linked), meta);
             this.#recordEvent(out, linked, 'change', meta);
           }
           return true;
