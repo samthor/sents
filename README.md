@@ -7,13 +7,11 @@ Filesystem watcher that uses `fs.watch` and friends (i.e., no polling).
 # Features
 
 * Zero dependencies 🍩 and no native code
-* Async, non-blocking directory scans (`fs/promises`) and non-recursive single-directory rescans
-* Global trailing-edge batching via `for await` or events (`'batch'`, `'raw'`)
-* Filtered per-directory watching on Linux (prunes excluded subdirectories before calling `fs.watch`)
+* Supports macOS, Linux, Windows (and probably others) via the same API
+* Fast, non-blocking watching: bursts of changes are grouped into batches, and edits in one folder won't re-walk the rest of your tree
+* Supports `for await`, `AbortSignal`, and `using` / `await using` (plus classic events)
 * Supports hard links (announces changes at all places an inode is found)
 * Handles awkward renames on case-insensitive filesystems ("foo" => "FOO" is announced)
-* Supports `AbortSignal` and explicit resource management (`using` / `await using`)
-* Uses `bigint` `lstat` internally for exact 64-bit inodes and nanosecond `mtimeNs` precision
 
 It does not support some features:
 
@@ -38,7 +36,7 @@ const watcher = watch('.', {
   filter: (rel) => rel.endsWith('/') || rel.endsWith('.md'),
 });
 
-// Yields coalesced WatchEvent[] batches after the initial scan completes.
+// Yields grouped batches of changes after the initial scan completes.
 for await (const batch of watcher) {
   for (const { type, name, ino } of batch) {
     console.warn(type.toUpperCase(), name, ino);
@@ -93,7 +91,7 @@ const watcher = watch('.', {
 * `filter` allows filtering of results (return `true` to include, default includes all)
   - When directories are passed, they end with `path.sep` (i.e., `/` most places); if you filter them out, `sents` never scans or watches their subdirectories
   - This should be a pure function—don't change results over time
-* `delay` is a global trailing-edge debounce in ms to aggregate bursts into a single batch (if negative/unset, coalesces on a microtask)
+* `delay` debounces rapid bursts of changes (in ms) into a single batch (if negative/unset, batches on a microtask)
 
 # Notes
 
@@ -113,3 +111,15 @@ console.log(watcher.files());
 ```
 
 Or pass `{ initial: true }` to receive the initial scan as the first yielded batch.
+
+## Glob Support
+
+This doesn't have glob support or any built-in filtering aside the controls above.
+If you want to write a command-line tool or similar, you should build a `filter` function that supports globs.
+Check out [sents-cli](https://npmjs.com/package/sents-cli).
+
+## Files Only
+
+Technically this package isn't a _file_ watcher, it's a _directory_ watcher (most file watchers are).
+It's not more efficient to watch single files than it is a whole directory (since it has to be watched in case the file is removed).
+If you just want to watch a small number of files for changes, be sure to allow them specifically in `filter`, while ignoring all other files or directories.
